@@ -74,8 +74,9 @@ it("gives a silent Codex cold start the measured default start window", async ()
 
 it("reopens Pi after a completed turn within its cold admission budget during warm attachment", async () => {
   const root = await mkdtemp(join(tmpdir(), "runnerd-pi-warm-admission-"));
-  const providerNode = process.platform === "linux" ? join(root, "node") : process.execPath;
-  if (process.platform === "linux") {
+  const stageProviderNode = process.platform === "linux" || process.platform === "darwin";
+  const providerNode = stageProviderNode ? join(root, "node") : process.execPath;
+  if (stageProviderNode) {
     await cp(process.execPath, providerNode, { dereference: true });
     await chmod(providerNode, 0o500);
     expect((await stat(providerNode)).mode & 0o777).toBe(0o500);

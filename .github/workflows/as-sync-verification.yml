@@ -10,7 +10,7 @@ concurrency:
 jobs:
   verify:
     name: ${{ matrix.label }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -74,8 +74,14 @@ jobs:
               node --test .github/scripts/tests/*.test.mjs
               node --test scripts/__tests__/run-vitest-stable-{shard,pr-mode}.test.mjs
               pnpm test:runner-acceptance
-              pnpm exec vitest run --config tests/restart-chaos/vitest.config.ts
               pnpm test:lifecycle-baseline:support
+          # The remote workspace oracle executes fixture code under macOS Seatbelt.
+          - label: qualification-restart-chaos
+            os: macos-15
+            command: |
+              pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
+              pnpm exec playwright install --only-shell chromium
+              pnpm exec vitest run --config tests/restart-chaos/vitest.config.ts
           - label: runner-static
             command: |
               pnpm --filter @paperclipai/paperclip-runner check:static

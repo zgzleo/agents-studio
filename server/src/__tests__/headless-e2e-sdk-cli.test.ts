@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { build } from "esbuild";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   createDb,
@@ -14,13 +16,12 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { PaperclipError, paperclip } from "@paperclipai/shared/sdk";
+import cliBuildConfig from "../../../cli/esbuild.config.mjs";
 import { createApp } from "../app.js";
 import type { StorageService } from "../storage/types.js";
 
 const execFileAsync = promisify(execFile);
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CLI_TSX_BIN = path.resolve(__dirname, "../../../cli/node_modules/.bin/tsx");
-const CLI_ENTRY = path.resolve(__dirname, "../../../cli/src/index.ts");
+const cliDir = fileURLToPath(new URL("../../../cli/", import.meta.url));
 
 const noopStorage: StorageService = {
   provider: "local_disk",
@@ -306,6 +307,28 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
   }, 90_000);
 
   it("drives `pc` CLI persona including `tasks run` lease wrapper end-to-end", async () => {
+    // Build the npm entry from this checkout once, including on standalone Vitest runs.
+    const cliPackage = await mkdtemp(path.join(tempHomeDir, "cli-"));
+    await build({ ...cliBuildConfig, absWorkingDir: cliDir, outdir: path.join(cliPackage, "dist") });
+    await execFileAsync(process.execPath, [
+      path.resolve(cliDir, "../scripts/generate-npm-package-json.mjs"),
+      "--output",
+      path.join(cliPackage, "package.json"),
+    ]);
+    const manifest = JSON.parse(await readFile(path.join(cliPackage, "package.json"), "utf8")) as {
+      bin: { pc: string };
+      dependencies: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+    };
+    // Stage only the runtime dependencies declared by the published package.
+    const installed = path.resolve(cliDir, "../node_modules/.pnpm/node_modules");
+    const presentOptional = Object.keys(manifest.optionalDependencies ?? {}).filter(name => existsSync(path.join(installed, name)));
+    for (const name of [...Object.keys(manifest.dependencies), ...presentOptional]) {
+      const target = path.join(cliPackage, "node_modules", name);
+      await mkdir(path.dirname(target), { recursive: true });
+      await symlink(await realpath(path.join(installed, name)), target, "junction");
+    }
+    const cliEntry = path.resolve(cliPackage, manifest.bin.pc);
     const cliEnv = {
       ...process.env,
       HOME: tempHomeDir,
@@ -315,7 +338,7 @@ databaseSuite("Headless Paperclip full-stack E2E (createApp + SDK + pc CLI)", ()
     };
 
     const runCli = async (args: string[]) => {
-      const { stdout } = await execFileAsync(CLI_TSX_BIN, [CLI_ENTRY, ...args], {
+      const { stdout } = await execFileAsync(process.execPath, [cliEntry, ...args], {
         env: cliEnv,
         timeout: 20_000,
       });

@@ -81,13 +81,21 @@ async function turnThroughShim(root: string, prompt: string, waitMs = 600) {
     }
   });
   const write = (value: unknown) => child.stdin.write(`${JSON.stringify(value)}\n`);
-  write({ id: 1, method: "turn/start", params: { threadId: "thread-1", input: [{ type: "text", text: prompt }] } });
-  await new Promise(resolve => setTimeout(resolve, 100));
-  const interruptedAt = Date.now();
-  write({ id: 2, method: "turn/interrupt", params: { threadId: "thread-1", turnId: "turn-1" } });
-  await new Promise(resolve => setTimeout(resolve, waitMs));
-  child.stdin.end();
-  const code = await new Promise<number | null>(resolve => child.on("close", resolve));
+  const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+  let code: number | null;
+  let interruptedAt: number;
+  try {
+    write({ id: 1, method: "turn/start", params: { threadId: "thread-1", input: [{ type: "text", text: prompt }] } });
+    // Start the interruption window after the fixture accepts the turn. Process
+    // startup time varies with the other test workers and is not part of PV1.
+    await expect.poll(() => lines.some(({ message }) => message.id === 1), { timeout: 5_000 }).toBe(true);
+    interruptedAt = Date.now();
+    write({ id: 2, method: "turn/interrupt", params: { threadId: "thread-1", turnId: "turn-1" } });
+    await new Promise(resolve => setTimeout(resolve, waitMs));
+  } finally {
+    child.stdin.end();
+    code = await closed;
+  }
   return {
     code, interruptedAt,
     acks: lines.filter(line => line.message.id === 2),
