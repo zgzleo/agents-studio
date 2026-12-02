@@ -9,7 +9,7 @@ const id = z.string().min(1);
 const filePath = z.string().min(1).max(512).refine(value => !value.startsWith("/") && !value.includes("\\") && !value.split("/").some(part => part === ".." || part === "." || !part), "Use a relative file path without traversal.");
 
 export const agentConfigurationResourceShape = {
-  permissions: updateAgentPermissionsSchema.extend({
+  permissions: updateAgentPermissionsSchema.omit({ codexProjectTaskAutoApprove: true }).extend({
     canCreateSkills: z.boolean(), trustPreset: updateAgentPermissionsSchema.shape.trustPreset.unwrap(),
   }).strict().optional(),
   instructions: z.object({

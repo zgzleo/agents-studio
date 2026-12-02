@@ -77,14 +77,36 @@ test('fails an override that has no justification', async () => {
   assert.match(result.errors[0], /needs a justification/);
 });
 
-test('reports requires_staging as a notice without failing', async () => {
+test('fails a requires_staging migration without an override', async () => {
   const result = await checkMigrationCompatibility([
     { fileName: migration('0233_drop'), sql: 'ALTER TABLE "issues" DROP COLUMN "note";' },
   ]);
 
+  assert.equal(result.passed, false);
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0], /0233_drop\.sql: requires_staging/);
+  assert.match(result.errors[0], /drop_column/);
+  assert.match(result.errors[0], /expand and contract migrations/);
+  assert.match(result.errors[0], /-- paperclip:migration-compat requires_staging: </);
+});
+
+test('passes a requires_staging migration with a justified in-file override', async () => {
+  const result = await checkMigrationCompatibility([{
+    fileName: migration('0233_drop'),
+    sql: '-- paperclip:migration-compat requires_staging: note is unused and ops accepts a maintenance deploy\nALTER TABLE "issues" DROP COLUMN "note";',
+  }]);
+
   assert.equal(result.passed, true);
   assert.deepEqual(result.errors, []);
-  assert.match(result.notices[0], /0233_drop\.sql: requires_staging/);
+  assert.match(result.notices[0], /0233_drop\.sql: requires_staging by override/);
+});
+
+test('passes an online_compatible migration without a notice', async () => {
+  const result = await checkMigrationCompatibility([
+    { fileName: migration('0233_add'), sql: 'ALTER TABLE "issues" ADD COLUMN "note" text;' },
+  ]);
+
+  assert.deepEqual(result, { passed: true, errors: [], notices: [] });
 });
 
 test('passes when a PR adds no migrations', async () => {
@@ -120,20 +142,32 @@ test('treats CREATE TABLE IF NOT EXISTS as new only when the target branch never
     priorMigrationSql: ['CREATE TABLE "widgets" ("id" uuid, "title" text);'],
   });
 
-  assert.deepEqual(fresh.notices, []);
-  assert.match(existing.notices[0], /0231_widgets\.sql: requires_staging/);
+  assert.equal(fresh.passed, true);
+  assert.equal(existing.passed, false);
+  assert.match(existing.errors[0], /0231_widgets\.sql: requires_staging/);
 });
 
-test("PR compatibility recognises only the canonical, checksum-qualified repair", async () => {
-  const fileName = migration("0467_fair_human_torch");
-  const sql = readFileSync(new URL("../../../packages/db/src/migrations/0467_fair_human_torch.sql", import.meta.url), "utf8");
-  const result = await checkMigrationCompatibility([{ fileName, sql }]);
-  assert.equal(result.passed, true);
-  assert.match(result.notices.join("\n"), /requires_staging/);
-  const changed = await checkMigrationCompatibility([{ fileName, sql: sql + "\n" }]);
-  assert.equal(changed.passed, false);
-  assert.match(changed.errors.join("\n"), /qualified SHA-256/);
-  for (const wrongPath of ["elsewhere/0467_fair_human_torch.sql", "packages/db/src/migrations/../migrations/0467_fair_human_torch.sql"]) {
-    assert.equal((await checkMigrationCompatibility([{ fileName: wrongPath, sql }])).passed, false);
-  }
-});
+for (const tag of ["0465_better_auth_account_identity", "0466_drop_project_environment", "0467_fair_human_torch"]) {
+  test(`PR compatibility qualifies only the published path and bytes for ${tag}`, async () => {
+    const fileName = migration(tag);
+    const sql = readFileSync(new URL(`../../../${fileName}`, import.meta.url), "utf8");
+    const guard = (path, bytes) => checkMigrationCompatibility([{ fileName: path, sql: bytes }]);
+    const accepted = await guard(fileName, sql);
+    assert.equal(accepted.passed, true);
+    assert.match(accepted.notices.join("\n"), /requires_staging by override/);
+
+    // Removing qualification must block even when the raw class is already requires_staging.
+    for (const path of [`elsewhere/${tag}.sql`, migration(`../migrations/${tag}`)]) {
+      const rejected = await guard(path, sql);
+      assert.equal(rejected.passed, false);
+      assert.deepEqual(rejected.notices, []);
+    }
+    const additive = 'CREATE TABLE "staging_fixture" ("id" uuid PRIMARY KEY);';
+    assert.equal((await guard(migration("0514_staging_fixture"), additive)).passed, true);
+    for (const changed of [sql + "\n", "-- comment\n" + sql, additive]) {
+      const rejected = await guard(fileName, changed);
+      assert.equal(rejected.passed, false);
+      assert.match(rejected.errors.join("\n"), /qualified SHA-256/);
+    }
+  });
+}

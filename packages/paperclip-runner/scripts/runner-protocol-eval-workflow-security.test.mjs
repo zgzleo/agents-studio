@@ -344,7 +344,7 @@ test('controlled workers keep the required GitHub-hosted origin even when the le
 test('requested parallelism respects both configured capacity and the selected runner cap', async () => {
   const workflow = await readFile(workflowPath, 'utf8');
   const script = workflowShell(workflow, 'Build the two bounded roster-plus-case matrices');
-  const prefix = script.slice(0, script.indexOf('node packages/paperclip-runner/scripts/runner-protocol-eval-campaign.mjs'));
+  const prefix = script.slice(0, script.indexOf('node scripts/runner/runner-protocol-eval-campaign.mjs'));
   assert.ok(prefix.includes('REQUESTED_MAX_PARALLEL'));
   for (const [configured, limit, requested, expected] of [['100', '57', '2', '2'], ['100', '57', '', '57'],
     ['100', '100', '', '100'], ['8', '57', '16', null], ['100', '57', '58', null], ['100', '57', '1', null]]) {
@@ -436,9 +436,9 @@ test('controlled capacity counts the filtered selection before any provider work
   const codex = { provider: 'codex', driver: 'codex_app_server', model: 'gpt-6' };
   const root = await mkdtemp(resolve(tmpdir(), 'runner-selected-capacity-'));
   try {
-    const defaults = resolve(root, 'packages/paperclip-runner/scripts/controlled-evals/hosted-defaults.json');
+    const defaults = resolve(root, 'scripts/runner/controlled-evals/hosted-defaults.json');
     await mkdir(resolve(defaults, '..'), { recursive: true });
-    await writeFile(defaults, await readFile(resolve(repositoryRoot, 'packages/paperclip-runner/scripts/controlled-evals/hosted-defaults.json')));
+    await writeFile(defaults, await readFile(resolve(repositoryRoot, 'scripts/runner/controlled-evals/hosted-defaults.json')));
     // Campaign size is the selection itself; the spend cap is enforced during manifest preparation.
     for (const [cells, expected] of [[[cell], 0], [Array(41).fill(cell), 0], [Array(512).fill(cell), 0],
       [Array(513).fill(cell), 1], [[{ ...cell, provider: 'unsupported' }], 1], [[], 1],

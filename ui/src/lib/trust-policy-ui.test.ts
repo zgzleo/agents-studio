@@ -11,6 +11,15 @@ import {
 } from "./trust-policy-ui";
 
 describe("trust-policy-ui low-trust boundary helpers", () => {
+  it.each([true, false])("omits the cached Codex owner grant (%s) from trust edits", granted => {
+    const current = { canCreateSkills: true, codexProjectTaskAutoApprove: granted };
+    for (const preset of ["standard", "low_trust_review"] as const) {
+      const patch = buildPermissionsForTrustPreset(current, preset);
+      expect(patch).not.toHaveProperty("codexProjectTaskAutoApprove");
+      expect(patch.canCreateSkills).toBe(true);
+    }
+  });
+
   it("drops hire authority when switching to the low-trust preset", () => {
     const demoted = buildPermissionsForTrustPreset(
       { canCreateAgents: true, canCreateSkills: true },

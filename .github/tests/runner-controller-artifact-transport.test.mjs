@@ -1,5 +1,5 @@
 import test from 'node:test';
-import { verifyControllerRuntime } from '../../packages/paperclip-runner/scripts/controlled-evals/verify-runtime.mjs';
+import { verifyControllerRuntime } from '../../scripts/runner/controlled-evals/verify-runtime.mjs';
 
 test('the uploaded controller preserves every inventoried runtime file', {
   skip: !process.env.PAPERCLIP_CONTROLLER_TRANSPORT_DIRECTORY,

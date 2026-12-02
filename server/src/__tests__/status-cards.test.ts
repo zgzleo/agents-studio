@@ -34,6 +34,7 @@ import { withBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { issueService } from "../services/issues.js";
+import { statusCardEvaluationService } from "../services/status-card-evaluation.js";
 import { statusCardService } from "../services/status-cards.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
@@ -632,7 +633,7 @@ describeEmbeddedPostgres("status card routes", () => {
     expect(updateIssue.description).not.toContain("Board-provided summary preferences");
   });
 
-  it("cancels refresh tasks when assignment wakeup fails", async () => {
+  it.each(["manual", "interval"] as const)("settles a failed %s refresh assignment and permits a board retry", async mode => {
     const company = await seedCompany();
     await enableStatusCards();
     await seedSummarizer(company.id);
@@ -650,26 +651,41 @@ describeEmbeddedPostgres("status card routes", () => {
       state: "active",
       queries: [{ scope: "issues", status: ["blocked"], updatedWithin: "7d", sort: "updated", limit: 20, offset: 0 }] as typeof card.queries,
     }).where(eq(statusCards.id, card.id));
-    const app = createApp(db, localBoardActor(), {
-      wakeup: async () => {
-        throw new Error("queue unavailable");
-      },
+    const stop = new AbortController();
+    const wakeup = vi.fn(async () => {
+      stop.abort();
+      throw new Error("queue unavailable");
     });
-
-    const response = await request(app).post(`/api/status-cards/${card.id}/refresh`).send({});
-
-    expect(response.status).toBe(500);
+    const app = createApp(db, localBoardActor(), { wakeup });
+    if (mode === "interval") {
+      await db.insert(issues).values({ companyId: company.id, title: "Release blocked", status: "blocked" });
+      await db.update(statusCards).set({
+        refreshPolicy: { ...defaultStatusCardRefreshPolicy, mode, intervalMinutes: 15 },
+        nextEvalAt: new Date(0), nextEvalReason: "refresh",
+      }).where(eq(statusCards.id, card.id));
+      const background = statusCardEvaluationService(db, { wakeup });
+      await expect(background.run(stop.signal)).rejects.toThrow("Status-card assignment failed");
+      await background.run(new AbortController().signal);
+    } else {
+      await request(app).post(`/api/status-cards/${card.id}/refresh`).send({}).expect(500);
+    }
+    expect(wakeup).toHaveBeenCalledTimes(1);
     expect(await service.getById(card.id)).toMatchObject({
       state: "error",
       generatingIssueId: null,
       failureReason: expect.stringContaining("cancelled"),
     });
-    expect(await db.select().from(issues).then((rows) => rows[0])).toMatchObject({ status: "cancelled" });
-    expect(await db.select().from(statusCardUpdates).where(eq(statusCardUpdates.cardId, card.id)).then((rows) => rows[0])).toMatchObject({
+    const [failed] = await db.select().from(statusCardUpdates).where(eq(statusCardUpdates.cardId, card.id));
+    expect(await issueService(db).getById(failed!.generationIssueId!)).toMatchObject({ status: "cancelled" });
+    expect(failed).toMatchObject({
       status: "failed",
       finishedAt: expect.any(Date),
       error: expect.stringContaining("cancelled"),
     });
+    const board = createApp(db, localBoardActor());
+    const retry = await request(board).post(`/api/status-cards/${card.id}/refresh`).send({}).expect(202);
+    expect(retry.body).toMatchObject({ enqueued: true, alreadyGenerating: false });
+    expect(retry.body.generatingIssue.id).not.toBe(failed!.generationIssueId);
   });
 
   it("cancels a refresh task when its optimistic claim loses to archival", async () => {

@@ -287,7 +287,7 @@ because a failed run starts again from the first statement. The pull-request
 guard fails a new `CONCURRENTLY` migration that is not in that list.
 
 **The rule for a new migration.** A pull request fails when a migration it adds
-is `unknown`. Rewrite the migration, split it into expand and contract
+is `unknown` or `requires_staging`. Rewrite the migration, split it into expand and contract
 migrations, or, when you have verified the migration yourself, state the class
 in the first lines of the migration file:
 
@@ -298,12 +298,16 @@ in the first lines of the migration file:
 Use `requires_staging` in place of `online_compatible` when the previous
 release cannot run against the migration. The justification is mandatory. The
 ordinary override is read from the migration file, so it is reviewed with the SQL
-and travels with it. The sole historical exception is the immutable 0467 repair:
-its external staging declaration requires the exact basename or canonical
-repository path and original SHA-256; any other path or bytes do not qualify. A contract migration (for example the `DROP COLUMN` that
+and travels with it. The published 0465, 0466 and 0467 migrations carry external staging
+declarations. Each requires the exact basename or canonical repository path and
+the original SHA-256. Stop the previous release before 0465 replaces the account
+identity unique index. A contract migration (for example the `DROP COLUMN` that
 follows an expand release) always classifies as `requires_staging`; mark it
 `online_compatible` this way once no running release uses the column.
-`requires_staging` does not fail the pull request yet; it prints a notice.
+Cloud stacks that serve two releases at once refuse a `requires_staging`
+release, so it ships only through a maintenance deploy. Prefer splitting it
+into expand and contract migrations; add the `requires_staging` override only
+when the maintenance deploy is accepted.
 
 Check a migration locally:
 

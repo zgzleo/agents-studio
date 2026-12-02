@@ -483,7 +483,7 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.drain();
         await reserved`select pg_advisory_unlock(913701)`; reserved.release(); reserved = undefined;
         const issue = await pendingIssue;
-        await server.settled();
+        await settleClock(server);
         expect(providerRequests).toEqual([]);
         const [waiting] = await fixture.$client`select eo.company_id, eo.is_terminal, eo.last_resolved_at from external_objects eo
           join external_object_mentions em on em.object_id=eo.id where em.source_issue_id=${issue.id}`;
@@ -622,7 +622,15 @@ describeDatabase("assembled maintenance server production wiring", () => {
     const fixture = createDb(databaseUrl, { maxConnections: 1 });
     try {
       await server.settled();
-      const company = await server.api<{ id: string }>("POST", "/companies", { name: "Status-card ingress" });
+      // The local_trusted server bootstraps this instance admin in the test database.
+      const { boardAuthService } = await import("../services/board-auth.js");
+      const boardKey = await boardAuthService(fixture).createNamedBoardApiKey({
+        userId: "local-board",
+        name: "Status-card test operator",
+        expiresAt: new Date(Date.now() + 15 * 60_000),
+      });
+      const boardHeaders = { authorization: `Bearer ${boardKey.token}` };
+      const company = await server.api<{ id: string }>("POST", "/companies", { name: "Status-card ingress" }, boardHeaders);
       const [agent] = await fixture.insert(agents).values({ companyId: company.id, name: "Controlled summarizer",
         status: "idle", adapterType: "process", adapterConfig: { command: "/usr/bin/false" } }).returning();
       const userId = randomUUID();
@@ -631,10 +639,10 @@ describeDatabase("assembled maintenance server production wiring", () => {
       const token = randomUUID();
       await fixture.insert(agentApiKeys).values({ companyId: company.id, agentId: agent!.id, name: "Controlled writer", responsibleUserId: userId,
         keyHash: createHash("sha256").update(token).digest("hex") });
-      await server.api("PATCH", "/instance/settings/experimental", { enableStatusCards: true });
+      await server.api("PATCH", "/instance/settings/experimental", { enableStatusCards: true }, boardHeaders);
       const card = await server.api<{ id: string; generatingIssueId: string }>("POST", `/companies/${company.id}/status-cards`, {
         interestPrompt: "Blocked tasks", agentId: agent!.id, refreshPolicy: { mode: "reactive", debounceSeconds: 60 },
-      });
+      }, boardHeaders);
       async function writeback(generationIssueId: string, compile: boolean) {
         const [run] = await fixture.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent!.id,
           status: "running", responsibleUserId: userId, contextSnapshot: { issueId: generationIssueId } }).returning();
@@ -645,14 +653,14 @@ describeDatabase("assembled maintenance server production wiring", () => {
         await server.api("PUT", `/status-cards/${card.id}/summary`, { markdown: "Controlled current blockers",
           changeSummary: "Controlled summary", generationIssueId }, headers);
         await fixture.$client`update heartbeat_runs set status='succeeded', finished_at=now() where id=${run!.id}`;
-        await server.api("PATCH", `/issues/${generationIssueId}`, { status: "done" });
+        await server.api("PATCH", `/issues/${generationIssueId}`, { status: "done" }, boardHeaders);
       }
       await writeback(card.generatingIssueId, true); await server.advance(30_000); await settleClock(server);
       const [compiled] = await fixture.$client`select state, query_version, generating_issue_id from status_cards where id=${card.id}`;
       expect(compiled).toMatchObject({ state: "active", query_version: 1, generating_issue_id: null });
       const changed = await server.api<{ id: string }>("POST", `/companies/${company.id}/issues`, {
         title: "Ordinary new blocker", status: "blocked",
-      });
+      }, boardHeaders);
       await server.advance(1_000); await settleClock(server);
       const [pending] = await fixture.$client`select pending_change_count, next_eval_at is not null as scheduled from status_cards where id=${card.id}`;
       expect(pending!.pending_change_count).toBeGreaterThan(0); expect(pending!.scheduled).toBe(true);

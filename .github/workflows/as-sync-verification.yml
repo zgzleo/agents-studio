@@ -1,7 +1,7 @@
 name: Agents Studio sync verification
 on:
   push:
-    branches: [sync/20261111-bc453342e, sync/20261118-1c556d5340, main]
+    branches: [sync/20261111-bc453342e, sync/20261118-1c556d5340, sync/20261202-ab2183aaed, main]
 permissions:
   contents: read
 concurrency:
@@ -18,13 +18,24 @@ jobs:
       matrix:
         include:
           - label: typecheck-build
-            command: "node scripts/typecheck-low-memory.mjs\npnpm build"
+            command: |
+              pnpm --dir scripts/typecheck-sandbox-providers install --frozen-lockfile --ignore-scripts
+              pnpm --dir packages/plugins/sandbox-providers/daytona install --ignore-workspace --frozen-lockfile --ignore-scripts
+              node scripts/link-plugin-dev-sdk.mjs
+              node scripts/typecheck-low-memory.mjs
+              pnpm build
           - label: inventory-policy
             command: |
               node scripts/check-as-sync-coverage.mjs
               # This isolated sync is qualified against the deployed baseline,
               # not a moving branch tip. An absent/unreachable base must fail.
-              if [[ "$GITHUB_REF" == refs/heads/sync/20261118-1c556d5340 ]]; then
+              if [[ "$GITHUB_REF" == refs/heads/sync/20261202-ab2183aaed ]]; then
+                baseline=f6ddcc8cc6e471986ac62c755af0392034a9bc75
+                git merge-base --is-ancestor "$baseline" HEAD
+                git merge-base --is-ancestor ab2183aaed99a516f9582e79656ac2284c6738f7 HEAD
+                pnpm --filter @paperclipai/db exec tsx scripts/migration-compatibility.ts --check --base "$baseline"
+              fi
+              if [[ "$GITHUB_REF" == refs/heads/sync/20261118-1c556d5340 || "$GITHUB_REF" == refs/heads/sync/20261202-ab2183aaed ]]; then
                 baseline=c6d22a229955ea1320193c563e218c1047dd593b
                 git merge-base --is-ancestor "$baseline" HEAD
                 pnpm --filter @paperclipai/db exec tsx scripts/migration-compatibility.ts --check --base "$baseline"
@@ -39,10 +50,61 @@ jobs:
             command: "node scripts/typecheck-test-projects.mjs --low-memory"
           - label: sandbox-providers
             command: "node scripts/test-sandbox-providers.mjs"
-          - label: runner-support
-            command: "pnpm test:e2e:runner:unit"
+          - label: runner-support-0
+            command: "node tests/runner-e2e/run-unit.mjs --shard-index 0 --shard-count 2"
+          - label: runner-support-1
+            command: "node tests/runner-e2e/run-unit.mjs --shard-index 1 --shard-count 2"
+          - label: standalone-workspaces
+            command: |
+              mkdir -p packages/plugins/examples/plugin-orchestration-smoke-example/node_modules
+              pnpm run preflight:workspace-links
+              pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
+              pnpm --dir packages/google-sheets-mcp-server test
+              pnpm --dir packages/kv-demo-mcp-server test
+              pnpm --dir packages/mcp-server test
+              pnpm --dir packages/tailscale-https-broker test
+              pnpm --dir packages/teams-catalog test
+              pnpm --dir packages/plugins/paperclip-plugin-fake-sandbox test
+              pnpm --dir packages/plugins/plugin-llm-wiki test
+              pnpm --dir packages/plugins/plugin-workspace-diff test
+              pnpm --dir packages/plugins/examples/plugin-authoring-smoke-example test
+              pnpm --dir packages/plugins/examples/plugin-orchestration-smoke-example test
+          - label: qualification-unit
+            command: |
+              node --test .github/scripts/tests/*.test.mjs
+              node --test scripts/__tests__/run-vitest-stable-{shard,pr-mode}.test.mjs
+              pnpm test:runner-acceptance
+              pnpm exec vitest run --config tests/restart-chaos/vitest.config.ts
+              pnpm test:lifecycle-baseline:support
           - label: runner-static
-            command: "pnpm --filter @paperclipai/paperclip-runner check:static"
+            command: |
+              pnpm --filter @paperclipai/paperclip-runner check:static
+              cd packages/paperclip-runner
+              node --test \
+                scripts/antigravity-provisioner-layout.test.mjs \
+                scripts/build-node-startup-timeout.test.mjs \
+                scripts/check-capability-inventory.test.mjs \
+                scripts/check-forbidden-imports.test.mjs \
+                scripts/check-numbered-milestones.test.mjs \
+                scripts/check-tracked-imports.test.mjs \
+                ../../scripts/runner/controlled-evals/hosted.test.mjs \
+                scripts/cursor-native-usage.test.mjs \
+                scripts/kimi-provider-pack-smoke.test.mjs \
+                scripts/materialize-antigravity-cli-distribution.test.mjs \
+                scripts/materialize-antigravity-distribution.test.mjs \
+                scripts/materialize-cursor-distribution.test.mjs \
+                scripts/patch-antigravity-runtime.test.mjs \
+                scripts/probe-antigravity-metadata.test.mjs \
+                scripts/provision-pi-package.test.mjs \
+                scripts/public-eval-chat.test.mjs \
+                scripts/publish-runner-protocol-eval-history.test.mjs \
+                scripts/qualify-cursor-denial.test.mjs \
+                scripts/render-runner-workflow-evalbook.test.mjs \
+                ../../scripts/runner/runner-protocol-eval-campaign.test.mjs \
+                scripts/runner-protocol-eval-metrics.test.mjs \
+                scripts/validate-doc-links.test.mjs \
+                test/acpx-cursor-subagents-package-contract.test.mjs \
+                test/capability-contract.test.mjs
           - label: runner-rust
             command: "pnpm --filter @paperclipai/paperclip-runner check:runner"
           - label: runner-package-1
@@ -68,27 +130,9 @@ jobs:
           - label: server-7
             command: "pnpm test:run:general -- --group general-server-without-chat-or-native-runner --shard-index 7 --shard-count 8"
           - label: native-runner-0
-            command: |
-              pnpm run preflight:workspace-links
-              pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
-              python3 - <<'PYTHON'
-              import json, subprocess
-              inventory = json.loads(subprocess.check_output(['node', 'scripts/run-vitest-stable.mjs', '--mode', 'general', '--group', 'general-server-native-runner', '--dry-run'], text=True))
-              files = inventory['selectedGeneralServerSuites'][0::2]
-              assert files
-              subprocess.run(['pnpm', 'exec', 'vitest', 'run', '--project', '@paperclipai/server', '--pool=forks', '--isolate', '--maxWorkers=1', '--no-file-parallelism', *files], check=True)
-              PYTHON
+            command: "PAPERCLIP_VITEST_MAX_WORKERS=1 pnpm test:run:general -- --group general-server-native-runner --shard-index 0 --shard-count 2"
           - label: native-runner-1
-            command: |
-              pnpm run preflight:workspace-links
-              pnpm --filter @paperclipai/plugin-sdk ensure-build-deps
-              python3 - <<'PYTHON'
-              import json, subprocess
-              inventory = json.loads(subprocess.check_output(['node', 'scripts/run-vitest-stable.mjs', '--mode', 'general', '--group', 'general-server-native-runner', '--dry-run'], text=True))
-              files = inventory['selectedGeneralServerSuites'][1::2]
-              assert files
-              subprocess.run(['pnpm', 'exec', 'vitest', 'run', '--project', '@paperclipai/server', '--pool=forks', '--isolate', '--maxWorkers=1', '--no-file-parallelism', *files], check=True)
-              PYTHON
+            command: "PAPERCLIP_VITEST_MAX_WORKERS=1 pnpm test:run:general -- --group general-server-native-runner --shard-index 1 --shard-count 2"
           - label: serialized-0
             command: "pnpm test:run:serialized -- --shard-index 0 --shard-count 2"
           - label: serialized-1
@@ -97,14 +141,16 @@ jobs:
             command: "pnpm test:run:general -- --group general-workspaces-a --shard-index 0 --shard-count 2"
           - label: workspaces-a-1
             command: "pnpm test:run:general -- --group general-workspaces-a --shard-index 1 --shard-count 2"
-          - label: workspaces-b
-            command: "pnpm test:run:general -- --group general-workspaces-b"
+          - label: workspaces-b-0
+            command: "pnpm test:run:general -- --group general-workspaces-b --shard-index 0 --shard-count 2"
+          - label: workspaces-b-1
+            command: "pnpm test:run:general -- --group general-workspaces-b --shard-index 1 --shard-count 2"
           - label: workspaces-c
             command: "pnpm test:run:general -- --group general-workspaces-c"
           - label: chat-0
-            command: "pnpm test:run:general -- --group general-chat --shard-index 0 --shard-count 2"
+            command: "PAPERCLIP_VITEST_MAX_WORKERS=3 pnpm test:run:general -- --group general-chat --shard-index 0 --shard-count 2"
           - label: chat-1
-            command: "pnpm test:run:general -- --group general-chat --shard-index 1 --shard-count 2"
+            command: "PAPERCLIP_VITEST_MAX_WORKERS=3 pnpm test:run:general -- --group general-chat --shard-index 1 --shard-count 2"
     env:
       # Qualification is first-attempt only. A manual rerun has separate evidence.
       PAPERCLIP_VITEST_RETRY: '0'
@@ -113,7 +159,7 @@ jobs:
       DO_NOT_TRACK: '1'
       PAPERCLIP_TEST_POSTGRES_RESERVED_PORTS: '3100,54329'
       PAPERCLIP_API_URL: http://127.0.0.1:1
-      PAPERCLIP_CHAT_SHARD_WORKERS: '3'
+      PAPERCLIP_CI_FULL: '1'
       CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

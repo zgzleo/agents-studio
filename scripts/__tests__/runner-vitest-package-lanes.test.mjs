@@ -12,7 +12,7 @@ import { defaultSuiteWeight, loadShardDurations } from "../general-server-shard.
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const runnerRoot = path.join(repoRoot, "packages/paperclip-runner");
-const laneWrapper = path.join(runnerRoot, "scripts/run-pr-vitest-lane.mjs");
+const laneWrapper = path.join(repoRoot, "scripts/runner/run-pr-vitest-lane.mjs");
 const prepCommands = [
   { command: "pnpm", args: ["run", "ensure:eval-build-deps"], cwd: runnerRoot },
   { command: "pnpm", args: ["run", "build:rust"], cwd: runnerRoot },

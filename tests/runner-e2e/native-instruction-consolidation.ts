@@ -111,7 +111,7 @@ const comparisonFiles = new Set([
   "packages/paperclip-runner/src/cli/opencode-proxy-input.test.ts",
   "packages/paperclip-runner/src/live/runnerd-codex-transport.test.ts",
   "packages/paperclip-runner/test/fixtures/fake-opencode-server.mjs",
-  "packages/paperclip-runner/src/backends/native-instruction-measurement.test.ts",
+  "tests/runner-e2e/native-instruction-measurement.test.ts",
   "tests/runner-e2e/native-instruction-consolidation.ts",
   "tests/runner-e2e/native-instruction-consolidation.test.ts",
   "tests/runner-e2e/native-completion-git-source.d.mts",
@@ -167,7 +167,7 @@ export function nativeInstructionVariant(read = (file: string) => readFileSync(j
 export function nativeInstructionDefinitionDigest() {
   return hash(nativeCompletionDefinitionDigest() + hash(readFileSync(new URL(import.meta.url)))
     + hash(readFileSync(join(root, "tests/runner-e2e/native-completion-git-source.mjs")))
-    + hash(readFileSync(join(root, "packages/paperclip-runner/src/backends/native-instruction-measurement.test.ts"))));
+    + hash(readFileSync(join(root, "tests/runner-e2e/native-instruction-measurement.test.ts"))));
 }
 
 export function assertNativeInstructionSelection(executions: readonly MatrixExecution[]) {
@@ -241,7 +241,7 @@ export function validateNativeInstructionMeasurement(measurement: {
   if (measurement.schema !== "paperclip.native-instruction-measurement.v2"
     || JSON.stringify(directActual) !== JSON.stringify(directExpected)
     || measurement.sourceSha !== source.sourceSha || measurement.sourceDirty !== false || measurement.providerCalls !== 0
-    || measurement.fixtureSha256 !== hash(readFileSync(join(root, "packages/paperclip-runner/src/backends/native-instruction-measurement.test.ts")))
+    || measurement.fixtureSha256 !== hash(readFileSync(join(root, "tests/runner-e2e/native-instruction-measurement.test.ts")))
     || JSON.stringify(actual) !== JSON.stringify(expected) || !files
     || Object.entries(files).some(([file, digest]) => measurement.sourceHashes[file.split('/').at(-1)!] !== digest))
     throw new Error("Invalid or incomplete native instruction measurement");
@@ -262,8 +262,8 @@ export function prepareNativeInstructionPreflight(directory: string) {
     : build("build:runner-binaries", "native-instruction-runnerd-build.txt");
   const runnerd = runnerdProof(source), buildSha256 = buildFingerprint();
   const measurementPath = join(directory, "native-instruction-measurement.json");
-  execFileSync(process.execPath, [join(root, "node_modules/vitest/vitest.mjs"), "run", "src/backends/native-instruction-measurement.test.ts"], {
-    cwd: join(root, "packages/paperclip-runner"), timeout: 60_000,
+  execFileSync(process.execPath, [join(root, "node_modules/vitest/vitest.mjs"), "run", "--config", "tests/runner-e2e/vitest.config.ts", "native-instruction-measurement.test.ts"], {
+    cwd: root, timeout: 60_000,
     env: { ...nativeCompletionPreflightEnvironment(process.env), PAPERCLIP_NATIVE_INSTRUCTION_REPORT: measurementPath }, stdio: "inherit",
   });
   const measurement = JSON.parse(readFileSync(measurementPath, "utf8"));

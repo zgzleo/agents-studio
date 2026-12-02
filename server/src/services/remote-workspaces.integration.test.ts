@@ -24,10 +24,11 @@ import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageService } from "../storage/types.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority,
   clearRemoteWorkspaceLocationForReleasedLease, createRemoteWorkspaceGitAuth, prepareRemoteWorkspaceRepository,
-  reserveRemoteWorkspace, saveRemoteWorkspace, shouldUseRemoteWorkspaces } from "./remote-workspaces.js";
+  reserveRemoteWorkspace, provisionRemoteWorkspace, saveRemoteWorkspace, shouldUseRemoteWorkspaces } from "./remote-workspaces.js";
 import type { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-runtime/native-safe-replacement.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { remoteWorkspaceCaptureFailureMessage } from "./remote-workspace-snapshot-archive.js";
 import { RemoteWorkspaceRestoreError } from "./remote-workspace-transport.js";
 import { readRemoteRunnerState } from "./native-runtime/native-session-executor.js";
 import { notFound } from "../errors.js";
@@ -407,7 +408,7 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
     }
   }, 60_000);
 
-  it.each(["same root", "different root", "destroyed allocation", "occupied root", "missing object", "stalled download", "transient restore", "full sandbox disk", "restore lock busy"] as const)(
+  it.each(["same root", "different root", "destroyed allocation", "occupied root", "missing object", "stalled download", "transient restore", "full sandbox disk", "full reused sandbox disk", "restore lock busy"] as const)(
     "preserves the published workspace path and files on a cold restore (%s)", async mode => {
     const reserved = await reserve({ kind: "empty" }), first = await target("sandbox-A");
     const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: first });
@@ -464,10 +465,23 @@ suite("remote workspace lifecycle with real Postgres and independent filesystem 
       expect(await fs.lstat(expectedRemoteRoot).catch(() => null)).toBeNull();
       vi.mocked(second.runner!.execute).mockRestore();
     }
-    if (mode === "full sandbox disk") {
+    if (mode === "full reused sandbox disk") {
+      // Staging 2026-11-24: an earlier run filled this reusable sandbox, and the
+      // next runs resumed it and failed the same way until the task was blocked.
+      await db.insert(environmentLeases).values({ id: randomUUID(), companyId: ids.company, environmentId: ids.environment,
+        heartbeatRunId: ids.run, issueId: ids.issue, provider: "daytona", providerLeaseId: newLease.providerLeaseId,
+        leasePolicy: "reuse_by_environment", status: "expired" });
+      await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment",
+        metadata: { ...newLease.metadata, agentId: ids.agent, reusableSandboxLease: { companyId: ids.company, environmentId: ids.environment } } })
+        .where(eq(environmentLeases.id, nextLease));
+      Object.assign(newLease, (await db.select().from(environmentLeases).where(eq(environmentLeases.id, nextLease)))[0]!);
+    }
+    if (mode === "full sandbox disk" || mode === "full reused sandbox disk") {
       // The sandbox cannot hold even one copy: every restored file write fails
-      // with ENOSPC. That repeats on every automatic retry, so it is named and
-      // goes to the board, whose Retry works once the sandbox has space.
+      // with ENOSPC. A new sandbox has the same disk, so on a sandbox made for
+      // this run that is named and goes to the board. A reused sandbox may be
+      // full of an earlier run's files: it leaves reuse, and the bounded retry
+      // restores on a new sandbox.
       const preload = path.join(root, "full-disk.cjs");
       await fs.writeFile(preload, `const fs=require('node:fs'),open=fs.promises.open;
 fs.promises.open=async(...args)=>{const handle=await open.apply(fs.promises,args);
@@ -479,10 +493,39 @@ require('node:module').syncBuiltinESMExports();`);
         ? { ...command, env: { ...command.env, NODE_OPTIONS: `--require ${preload}` } } : command));
       const full = await prepareRemoteWorkspace({ db, storage, workspace: reservedAgain, runId: nextRun, lease: newLease, target: second })
         .then(() => null, (error: unknown) => error as RemoteWorkspaceRestoreError);
-      expect(full).toMatchObject({ step: "sandbox_restore", retryable: false, message: "remote_workspace_restore_failed: step=sandbox_restore; "
+      const reused = mode === "full reused sandbox disk";
+      expect(full).toMatchObject({ step: "sandbox_restore", retryable: reused, message: "remote_workspace_restore_failed: step=sandbox_restore; "
         + "remote_workspace_operation_failed: operation=restore exit=1; remote_workspace_restore_failed: stage=extract reason=sandbox_disk_full" });
+      const [after] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, nextLease));
+      if (reused) {
+        expect(after!.metadata).not.toHaveProperty("reusableSandboxLease");
+        expect(after!.metadata?.reusableSandboxLeaseSuperseded).toMatchObject({ reason: "sandbox_disk_full", supersededByRunId: nextRun,
+          reusableSandboxLease: { companyId: ids.company, environmentId: ids.environment } });
+      } else expect(after!.metadata).toEqual(newLease.metadata);
       expect(await fs.lstat(expectedRemoteRoot).catch(() => null)).toBeNull();
       vi.mocked(second.runner!.execute).mockRestore();
+      if (reused) {
+        // The bounded retry is a new run on a new sandbox. The full sandbox
+        // stays as it was, and the retry restores the saved files.
+        await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, nextRun));
+        const [ended] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, nextLease));
+        await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", metadata: { ...ended!.metadata,
+          remoteExecutionTermination: remoteTerminationReceipt(ended as EnvironmentLease, { providerLeaseId: ended!.providerLeaseId, state: "stopped" }) } })
+          .where(eq(environmentLeases.id, nextLease));
+        const retryRun = randomUUID(), retryLease = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: retryRun, companyId: ids.company, agentId: ids.agent, nativeIssueId: ids.issue, runtimeMode: "native", status: "running" });
+        const [fresh] = await db.insert(environmentLeases).values({ id: retryLease, companyId: ids.company, environmentId: ids.environment,
+          heartbeatRunId: retryRun, issueId: ids.issue, provider: "daytona", providerLeaseId: `allocation-${retryLease}`,
+          leasePolicy: "reuse_by_environment", status: "active" }).returning();
+        const retryWorkspace = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: retryRun,
+          agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+        const newSandbox = await target("sandbox-C");
+        const retried = await prepareRemoteWorkspace({ db, storage, workspace: retryWorkspace, runId: retryRun, lease: fresh as EnvironmentLease, target: newSandbox });
+        expect(retried.remoteRoot.startsWith(newSandbox.remoteCwd)).toBe(true);
+        expect(await fs.readFile(path.join(retried.remoteRoot, "report.md"), "utf8")).toBe("useful saved result\n");
+        expect(await fs.readFile(path.join(retried.remoteRoot, "binary.bin"))).toEqual(Buffer.from([0, 1, 255]));
+        return;
+      }
     }
     if (mode === "restore lock busy") {
       const lockDirectory = path.join(path.dirname(expectedRemoteRoot), ".paperclip-runtime", "workspace-restore-locks");
@@ -1731,6 +1774,107 @@ require('node:module').syncBuiltinESMExports();`);
     expect(upload).not.toHaveBeenCalled();
     expect(readRemoteWorkspaceAuthority((await workspace(reserved.id)).metadata)?.snapshotId).toBe(newer.snapshotId);
   }, 60_000);
+
+  it.each(["prepare", "provision", "migrate"] as const)("saves beside actual %s started first", async mode => {
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", nativeIssueId: null, issueId: ids.issue,
+      contextSnapshot: { issueId: ids.issue } }).where(eq(heartbeatRuns.id, ids.run));
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, ids.issue));
+    const remote = await target("concurrent-save");
+    const reserved = await reserve({ kind: "empty" });
+    const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
+      lease: await lease(), target: remote });
+    await fs.writeFile(path.join(prepared.remoteRoot, "saved.txt"), "one preserved result\n");
+    const currentWorkspace = await workspace(reserved.id);
+    const authority = readRemoteWorkspaceAuthority(currentWorkspace.metadata)!;
+    const saveDb = createDb(databaseUrl!, { maxConnections: 1, applicationName: "save-order-reverse-save" });
+    const peerDb = createDb(databaseUrl!, { maxConnections: 1, applicationName: "save-order-reverse-peer" });
+    await saveDb.execute(sql`select set_config('deadlock_timeout', '50ms', false)`);
+    function gate() {
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+      return { resolve, promise };
+    }
+    const ready = gate(), release = gate();
+    const barrier = db.transaction(async tx => {
+      await tx.select({ id: executionWorkspaces.id }).from(executionWorkspaces)
+        .where(eq(executionWorkspaces.id, currentWorkspace.id)).for("update");
+      ready.resolve(); await release.promise;
+    });
+    await ready.promise;
+    const command = "printf 'effect\\n' >> provision-count.txt";
+    const provisionRelease = gate();
+    let provisionWaiting = false;
+    const execute = remote.runner!.execute.bind(remote.runner!);
+    remote.runner!.execute = async input => {
+      if (mode === "provision" && input.command === "bash" && input.args?.[1] === command) {
+        provisionWaiting = true;
+        await provisionRelease.promise;
+      }
+      const result = await execute(input);
+      if (result.exitCode !== 0) console.error("workspace-save-order-child-failure", {
+        command: input.command, code: result.exitCode, signal: result.signal,
+        cause: remoteWorkspaceCaptureFailureMessage({ message: result.stderr.trim() }),
+      });
+      return result;
+    };
+    const provision = () => provisionRemoteWorkspace({ db: peerDb, companyId: ids.company, workspaceId: currentWorkspace.id,
+      runId: ids.run, epoch: authority.epoch, remoteCwd: authority.location!.remoteCwd, target: remote, commands: [command] });
+    const settle = <T,>(work: Promise<T>): Promise<PromiseSettledResult<T>> => work.then(
+      value => ({ status: "fulfilled", value }), reason => ({ status: "rejected", reason }));
+    let saving: Promise<PromiseSettledResult<Awaited<ReturnType<typeof saveRemoteWorkspace>>>> | undefined;
+    let peer: Promise<PromiseSettledResult<unknown>> | undefined;
+    try {
+      const waiting = async (application: string) => (await db.execute<{ pid: number; query: string; blockers: number[] }>(sql`
+        select pid, query, pg_blocking_pids(pid) as blockers from pg_stat_activity
+        where datname = current_database() and application_name = ${application} and wait_event_type = 'Lock'`))[0];
+      peer = settle<unknown>(mode === "prepare" ? prepareRemoteWorkspace({ db: peerDb, storage,
+        workspace: currentWorkspace, runId: ids.run, lease: prepared.lease, target: remote })
+        : mode === "provision" ? provision() : migrateRemoteWorkspace({ db: peerDb, storage,
+          companyId: ids.company, workspaceId: currentWorkspace.id, apply: true }));
+      await expect.poll(async () => (await waiting("save-order-reverse-peer"))?.query,
+        { timeout: 5000 }).toContain('"execution_workspaces"');
+      const peerWait = await waiting("save-order-reverse-peer");
+      saving = settle(saveRemoteWorkspace({ db: saveDb, storage, workspace: currentWorkspace,
+        runId: ids.run, lease: prepared.lease, target: remote, boundary: "checkpoint", assertOwned: async () => undefined }));
+      await expect.poll(async () => Boolean(await waiting("save-order-reverse-save")), { timeout: 5000 }).toBe(true);
+      const saveWait = await waiting("save-order-reverse-save");
+      release.resolve(); await barrier;
+      if (mode === "provision") {
+        // Exercise overlapping database operations without racing the archive's
+        // source-consistency check against the provisioning filesystem write.
+        await expect.poll(() => provisionWaiting, { timeout: 5000 }).toBe(true);
+        await saving;
+        provisionRelease.resolve();
+      }
+      const results = await Promise.all([saving, peer]);
+      const errors = results.filter(result => result.status === "rejected").map(result =>
+        (result as PromiseRejectedResult).reason as Error & { cause?: { code?: string; detail?: string; where?: string } });
+      if (errors.length) console.info("save-order-reverse-postgres-evidence", JSON.stringify({ mode,
+        peerQuery: peerWait?.query, saveQuery: saveWait?.query,
+        errors: errors.map(error => ({ code: error.cause?.code, detail: error.cause?.detail, where: error.cause?.where })) }));
+      expect(errors).toEqual([]);
+      if (mode === "migrate") expect((results[1] as PromiseFulfilledResult<unknown>).value).toMatchObject({ applied: true, replayed: true });
+      if (mode === "provision") {
+        await provision();
+        expect(await fs.readFile(path.join(authority.location!.remoteCwd, "provision-count.txt"), "utf8")).toBe("effect\n");
+        expect(await db.select().from(workspaceOperations).where(and(eq(workspaceOperations.companyId, ids.company),
+          eq(workspaceOperations.heartbeatRunId, ids.run), eq(workspaceOperations.phase, "remote_workspace_provision"))))
+          .toEqual([expect.objectContaining({ issueId: ids.issue, status: "succeeded", metadata: expect.objectContaining({ uncertain: false }) })]);
+      }
+      const [current] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, currentWorkspace.id));
+      const saved = await saveRemoteWorkspace({ db: saveDb, storage, workspace: current,
+        runId: ids.run, lease: prepared.lease, target: remote, assertOwned: async () => undefined });
+      const loaded = await createSavedWorkspaceLoader(db, storage)({ companyId: ids.company,
+        workspaceId: currentWorkspace.id, snapshotId: saved.snapshotId });
+      try {
+        expect(await fs.readFile(path.join(loaded.root, "saved.txt"), "utf8")).toBe("one preserved result\n");
+        if (mode === "provision") expect(await fs.readFile(path.join(loaded.root, "provision-count.txt"), "utf8")).toBe("effect\n");
+      } finally { await loaded.cleanup(); }
+    } finally {
+      provisionRelease.resolve(); release.resolve(); await barrier; await Promise.all([saving, peer]);
+      await saveDb.$client.end(); await peerDb.$client.end();
+    }
+  }, 30_000);
 
   it("retains an uncertain provisioning command and never replays its external effect", async () => {
     const reserved = await reserve({ kind: "empty" }), first = await target("provision-sandbox");

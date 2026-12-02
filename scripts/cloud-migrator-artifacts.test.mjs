@@ -224,13 +224,20 @@ test("AWS trust is master-only and publication policy cannot overwrite objects",
   assert.ok(workflow.indexOf(" verify-install migrator-artifacts") < workflow.indexOf("actions/upload-artifact@"), "the real dependency smoke must pass before artifact upload");
 });
 
-test("packed project environment repair retains original hash and staging qualification", () => {
-  const tag = "0467_fair_human_torch";
-  const sql = readFileSync(new URL("../packages/db/src/migrations/" + tag + ".sql", import.meta.url), "utf8");
-  const row = migrationCompatibility(dbArchive({ [tag]: sql }), classify).migrations[0];
-  assert.equal(row.sqlSha256, "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1");
-  assert.equal(row.compatibility, "requires_staging");
-  assert.equal(row.classified, "unknown");
-  assert.ok(row.reasons.some(reason => reason.code === "lock_hazard_validated_foreign_key"));
-  assert.equal(migrationCompatibility(dbArchive({ [tag]: sql + "\n" }), classify).migrations[0].compatibility, "unknown");
-});
+for (const [tag, digest, classified, reason] of [
+  ["0465_better_auth_account_identity", "5a6438d8f658cc28a77260b5df84115537969e2fb28caa92c185059c393bb6d2", "requires_staging", "create_unique_index_existing_table"],
+  ["0466_drop_project_environment", "07ca1c666c6471fdb9ce7a0a5fb31bf1a074138466fa8daae50b53199b8e0d7c", "requires_staging", "drop_column"],
+  ["0467_fair_human_torch", "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1", "unknown", "lock_hazard_validated_foreign_key"],
+]) {
+  test(`packed ${tag} retains its published hash, raw hazard and staging declaration`, () => {
+    const sql = readFileSync(new URL(`../packages/db/src/migrations/${tag}.sql`, import.meta.url), "utf8");
+    const packed = bytes => migrationCompatibility(dbArchive({ [tag]: bytes }), classify).migrations[0];
+    const row = packed(sql);
+    assert.equal(row.sqlSha256, digest);
+    assert.equal(row.compatibility, "requires_staging");
+    assert.equal(row.override, true);
+    assert.equal(row.classified, classified);
+    assert.ok(row.reasons.some(item => item.code === reason));
+    assert.equal(packed(sql + "\n").compatibility, "unknown");
+  });
+}

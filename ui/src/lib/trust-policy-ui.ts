@@ -48,7 +48,8 @@ export function buildPermissionsForTrustPreset(
   permissions: Partial<AgentPermissions> | null | undefined,
   preset: TrustPreset,
 ): Partial<AgentPermissions> {
-  const current = permissions ?? {};
+  // A trust edit must never replay a cached owner grant after revocation.
+  const { codexProjectTaskAutoApprove: _ownerGrant, ...current } = permissions ?? {};
   if (preset === LOW_TRUST_REVIEW_PRESET) {
     return {
       ...current,

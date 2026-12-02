@@ -546,25 +546,42 @@ export function collectCreatedTables(sql: string): string[] {
   return names;
 }
 
+// Published migrations cannot acquire SQL directives without changing their checksums.
+const publishedStaging = new Map([
+  ["0465_better_auth_account_identity.sql", {
+    sha256: "5a6438d8f658cc28a77260b5df84115537969e2fb28caa92c185059c393bb6d2",
+    justification: "Stop the previous release before replacing issuer-scoped account uniqueness with the provider/account unique index. Deploy during maintenance.",
+  }],
+  ["0466_drop_project_environment.sql", {
+    sha256: "07ca1c666c6471fdb9ce7a0a5fb31bf1a074138466fa8daae50b53199b8e0d7c",
+    justification: "Stop the previous release before dropping projects.environment_id. Apply 0466 and 0467 together with the normal executor to preserve environment associations.",
+  }],
+  ["0467_fair_human_torch.sql", {
+    sha256: "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1",
+    justification: "Pause the previous release before the qualified 0466/0467 drop/repair pair. Use the normal executor to preserve environment associations; the validated foreign key can hold table locks. SQL bytes and executor checksums remain unchanged.",
+  }],
+]);
+
+function qualifyLegacyStaging(fileName: string | undefined, sql: string, result: MigrationCompatResult): MigrationCompatResult {
+  if (!fileName) return result;
+  const declaration = publishedStaging.get(fileName.replace(/^packages\/db\/src\/migrations\//, ""));
+  if (!declaration) return result;
+  if (createHash("sha256").update(sql).digest("hex") !== declaration.sha256) {
+    return {
+      ...result, compatibility: "unknown", override: null,
+      overrideError: "The published migration does not match its qualified SHA-256; preserve the original migration bytes.",
+    };
+  }
+  return {
+    ...result, compatibility: "requires_staging",
+    override: { compatibility: "requires_staging", justification: declaration.justification },
+  };
+}
+
 /**
  * Classifies migrations in apply order. Each one is judged knowing the tables
  * that `priorSql` and the earlier entries of `sqls` created.
  */
-// Published overlap-repair SQL is checksum-pinned by the executor. Never edit
-// those bytes to add a classification comment. This declaration can only make
-// the qualified historical migration require staging, never online-compatible.
-function qualifyLegacyStaging(fileName: string | undefined, sql: string, result: MigrationCompatResult): MigrationCompatResult {
-  if (fileName !== "0467_fair_human_torch.sql" && fileName !== "packages/db/src/migrations/0467_fair_human_torch.sql") return result;
-  const sha256 = createHash("sha256").update(sql).digest("hex");
-  if (sha256 !== "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1") {
-    return { ...result, compatibility: "unknown", override: null,
-      overrideError: "The published project environment repair does not match its qualified SHA-256; preserve the original migration bytes." };
-  }
-  return { ...result, compatibility: "requires_staging",
-    override: { compatibility: "requires_staging",
-      justification: "Pause the previous release before the qualified 0466/0467 drop/repair pair. Use the normal executor to preserve environment associations; the validated foreign key can hold table locks. SQL bytes and executor checksums remain unchanged." } };
-}
-
 export function classifyMigrationSequence(sqls: readonly string[], priorSql: readonly string[] = [], fileNames: readonly string[] = []): MigrationCompatResult[] {
   const existingTables = new Set<string>(priorSql.flatMap(collectCreatedTables));
   return sqls.map((sql, index) => {
@@ -601,6 +618,20 @@ function describeReasons(result: MigrationCompatResult, compatibility: Migration
     .map((reason) => `    - ${reason.code}${reason.statements.length ? ` (statement ${reason.statements.join(", ")})` : ""}: ${reason.message}`);
 }
 
+const ONLINE_COMPATIBLE_OVERRIDE_TEMPLATE = `-- ${MIGRATION_COMPAT_DIRECTIVE} online_compatible: <why the previous release keeps working and no lock is held long>`;
+const REQUIRES_STAGING_OVERRIDE_TEMPLATE = `-- ${MIGRATION_COMPAT_DIRECTIVE} requires_staging: <why this cannot be split and who accepts the maintenance deploy>`;
+
+function formatBlocker(fileName: string, result: MigrationCompatResult, summary: string, remedies: readonly string[]): string {
+  return [
+    `${fileName}: ${summary}`,
+    ...describeReasons(result, "requires_staging"),
+    ...describeReasons(result, "unknown"),
+    "  Do one of the following:",
+    ...remedies.map((remedy, index) => `    ${index + 1}. ${remedy}`),
+    "  See \"Migration compatibility with the running release\" in doc/DATABASE.md.",
+  ].join("\n");
+}
+
 export type MigrationCompatGuardOptions = {
   /**
    * SQL of every migration that applies before the new ones. Without it,
@@ -617,8 +648,7 @@ export type MigrationCompatGuardOptions = {
 
 /**
  * The pull-request guard for migrations a change adds, in apply order.
- * `unknown` without a valid override fails. `requires_staging` passes with a
- * notice until deployers enforce staging.
+ * `unknown` or `requires_staging` without a valid override fails.
  */
 export function checkNewMigrationCompatibility(
   migrations: readonly MigrationCompatInput[],
@@ -643,25 +673,25 @@ export function checkNewMigrationCompatibility(
     if (result.overrideError) {
       errors.push(`${fileName}: ${result.overrideError}`);
     } else if (result.compatibility === "unknown") {
-      errors.push([
-        `${fileName}: cannot tell whether this migration is safe to apply while the previous release is still running.`,
-        ...describeReasons(result, "unknown"),
-        "  Do one of the following:",
-        "    1. Rewrite it so every statement is recognized as compatible, for example CREATE INDEX CONCURRENTLY,",
-        "       ADD CONSTRAINT ... NOT VALID, or a nullable column or constant default.",
-        "    2. Split it into an expand migration now and a contract migration in a later release.",
-        "    3. If you have verified it yourself, make these the first lines of the file:",
-        `         -- ${MIGRATION_COMPAT_DIRECTIVE} online_compatible: <why the previous release keeps working and no lock is held long>`,
-        `       or, if the previous release cannot run against it:`,
-        `         -- ${MIGRATION_COMPAT_DIRECTIVE} requires_staging: <what has to ship first>`,
-        "  See \"Migration compatibility with the running release\" in doc/DATABASE.md.",
-      ].join("\n"));
+      errors.push(formatBlocker(fileName, result, "cannot tell whether this migration is safe to apply while the previous release is still running.", [
+        "Rewrite it so every statement is recognized as compatible, for example CREATE INDEX CONCURRENTLY,\n       ADD CONSTRAINT ... NOT VALID, or a nullable column or constant default.",
+        "Split it into an expand migration now and a contract migration in a later release.",
+        [
+          "If you have verified it yourself, make these the first lines of the file:",
+          `         ${ONLINE_COMPATIBLE_OVERRIDE_TEMPLATE}`,
+          "       or, if the previous release cannot run against it and a maintenance deploy is acceptable:",
+          `         ${REQUIRES_STAGING_OVERRIDE_TEMPLATE}`,
+        ].join("\n"),
+      ]));
     } else if (result.compatibility === "requires_staging") {
-      notices.push([
-        `${fileName}: requires_staging. The previous release cannot keep running against this migration, so a deployer that may not pause will hold it back.`,
-        ...(result.override ? [`    - override: ${result.override.justification}`] : describeReasons(result, "requires_staging")),
-        "  This does not fail the check yet. Prefer an expand migration now and the contract migration in a later release.",
-      ].join("\n"));
+      if (result.override) {
+        notices.push(`${fileName}: requires_staging by override, so it ships with a maintenance deploy: ${result.override.justification}`);
+      } else {
+        errors.push(formatBlocker(fileName, result, "requires_staging. The previous release cannot keep running against this migration, so every deployer that serves two releases at once refuses it and the release needs a maintenance deploy.", [
+          "Split it into backward-compatible expand and contract migrations: ship the expand migration\n       (new tables, nullable columns, NOT VALID constraints, CONCURRENTLY indexes) and the code that\n       uses it now, and the contract migration (drops, renames, NOT NULL) in a later release.",
+          `If a maintenance deploy is acceptable, make this the first line of the file:\n         ${REQUIRES_STAGING_OVERRIDE_TEMPLATE}`,
+        ]));
+      }
     } else if (result.override) {
       notices.push(`${fileName}: online_compatible by override (classifier said ${result.classified}): ${result.override.justification}`);
     }

@@ -7,7 +7,8 @@
 //   tsx scripts/migration-compatibility.ts <file.sql>...   classify the named files
 //   tsx scripts/migration-compatibility.ts --check [--base <ref>]
 //       fail when a migration added since the merge base with <ref>
-//       (default origin/main, origin/master, main, then master) is `unknown` without an override
+//       (default origin/main, origin/master, main, then master) is `unknown` or
+//       `requires_staging` without an override
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -80,7 +81,7 @@ function check(requestedBase: string | null): number {
   for (const notice of result.notices) console.log(`notice: ${notice}`);
   for (const error of result.errors) console.error(`error: ${error}`);
   if (result.passed) {
-    console.log(`migration compatibility: ${added.files.length} new migration(s) since ${added.base.slice(0, 12)}, none unclassified.`);
+    console.log(`migration compatibility: ${added.files.length} new migration(s) since ${added.base.slice(0, 12)}, none blocked.`);
   }
   return result.passed ? 0 : 1;
 }
@@ -98,10 +99,16 @@ function main(): number {
   // after the whole journal when it is not in the journal yet.
   const results = named.length === 0
     ? classifyMigrationSequence(journal.map((input) => input.sql), [], journal.map((input) => input.fileName)).map((result, index) => ({ fileName: journal[index].fileName, ...result }))
-    : named.map(read).map((input) => {
+    : named.map((file) => {
+      const input = read(file);
+      // Only a journal path can supply a name for published checksum declarations.
+      // In particular, don't reduce an arbitrary CLI path to its basename.
+      const journalPath = path.join(migrationsDir, input.fileName);
+      const qualifiedNames = file === journalPath || file === path.relative(process.cwd(), journalPath)
+        ? [input.fileName] : [];
       const position = journal.findIndex((entry) => entry.fileName === input.fileName);
       const prior = (position === -1 ? journal : journal.slice(0, position)).map((entry) => entry.sql);
-      return { fileName: input.fileName, ...classifyMigrationSequence([input.sql], prior, [input.fileName])[0] };
+      return { fileName: input.fileName, ...classifyMigrationSequence([input.sql], prior, qualifiedNames)[0] };
     });
   if (flag("--json")) {
     console.log(JSON.stringify(results, null, 2));
