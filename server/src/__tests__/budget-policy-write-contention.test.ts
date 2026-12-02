@@ -60,5 +60,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const saved = await db.select().from(budgetPolicies).where(eq(budgetPolicies.companyId, companyId));
     expect(saved).toHaveLength(agentIds.length + 1);
     expect(saved.find(policy => policy.scopeType === "company")?.amount).toBe(2000);
+    for (const [index, agentId] of agentIds.entries()) {
+      expect(saved.find(policy => policy.scopeType === "agent" && policy.scopeId === agentId)?.amount).toBe(100 + index);
+    }
   }, 60_000);
 });

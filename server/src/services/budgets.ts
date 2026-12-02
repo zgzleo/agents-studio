@@ -1364,6 +1364,10 @@ export async function reconcileDueBudgetPolicies(db: Db, options: { startup?: bo
   return { nextCursor: rows.length === 100 ? rows[rows.length - 1].id : null, ...(hadFailures ? { hadFailures: true } : {}) };
 }
 
+// Policy edits fence the same company's policies. Wait before opening the RR
+// snapshot, including when another service instance submitted the prior edit.
+const policyWrites = new Map<string, Promise<BudgetPolicySummary>>();
+
 export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
   const mutate = <T>(companyId: string, work: (service: ReturnType<typeof budgetServiceInTransaction>) => Promise<T>,
     scope?: { scopeType: string; scopeId: string }) => withOperationAccountingTransaction(db, companyId, async (tx, publications) => {
@@ -1388,8 +1392,17 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
     reconcileScope: (companyId: string, scopeType: BudgetScopeType, scopeId: string) =>
       mutate(companyId, service => service.reconcileScope(companyId, scopeType, scopeId), { scopeType, scopeId }),
     reconcilePolicies: () => reconcileDueBudgetPolicies(db, { startup: true }),
-    upsertPolicy: (companyId: string, input: BudgetPolicyUpsertInput, actorUserId: string | null) =>
-      mutate(companyId, service => service.upsertPolicy(companyId, input, actorUserId), input),
+    upsertPolicy: async (companyId: string, input: BudgetPolicyUpsertInput, actorUserId: string | null) => {
+      const previous = policyWrites.get(companyId) ?? Promise.resolve();
+      const current = previous.catch(() => undefined).then(() =>
+        mutate(companyId, service => service.upsertPolicy(companyId, input, actorUserId), input));
+      policyWrites.set(companyId, current);
+      try {
+        return await current;
+      } finally {
+        if (policyWrites.get(companyId) === current) policyWrites.delete(companyId);
+      }
+    },
     evaluateCostEvent: (event: typeof costEvents.$inferSelect) => withOperationAccountingTransaction(db, event.companyId, tx => queueBudgetEvaluation(tx, { companyId: event.companyId, agentId: event.agentId, projectId: event.projectId })),
     getInvocationBlock: (companyId: string, agentId: string | null, context?: AdmissionContext) =>
       withBudgetSpan("budget.admission.inspect", () => withAccountingReadSnapshot(db, companyId,
